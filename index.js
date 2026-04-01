@@ -11,19 +11,32 @@ const {
   AuditLogEvent,
   ChannelType,
   EmbedBuilder,
-  ActivityType
+  ActivityType,
+  Collection
 } = require("discord.js");
 const { joinVoiceChannel, getVoiceConnection } = require("@discordjs/voice");
+
+/* =========================
+   ENV CHECK
+========================= */
+if (!process.env.TOKEN) {
+  throw new Error("TOKEN .env içinde yok.");
+}
+
+if (!process.env.OWNER_IDS) {
+  console.warn("UYARI: OWNER_IDS boş. En az bir owner ID eklemen önerilir.");
+}
 
 /* =========================
    EXPRESS / UPTIMEROBOT
 ========================= */
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
-app.get("/", (_, res) => res.status(200).send("Bot aktif 🔥"));
-app.get("/health", (_, res) => res.status(200).send("OK"));
-app.use((_, res) => res.status(200).send("Bot aktif 🔥"));
+app.disable("x-powered-by");
+app.get("/", (_, res) => res.status(200).send("Bot aktif"));
+app.get("/health", (_, res) => res.status(200).json({ ok: true, uptime: process.uptime() }));
+app.use((_, res) => res.status(200).send("Bot aktif"));
 
 app.listen(PORT, () => {
   console.log(`Web server aktif: ${PORT}`);
@@ -50,10 +63,12 @@ const client = new Client({
 });
 
 const PREFIX = process.env.PREFIX || ".";
-const OWNER_IDS = (process.env.OWNER_IDS || "")
-  .split(",")
-  .map((id) => id.trim())
-  .filter(Boolean);
+const OWNER_IDS = new Set(
+  (process.env.OWNER_IDS || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
 
 const AUTO_CHANNEL_JOIN = process.env.AUTO_CHANNEL_JOIN || null;
 
@@ -75,6 +90,10 @@ const COLORS = {
   white: 0xFFFFFF
 };
 
+const SAFE_REPLY = {
+  allowedMentions: { parse: [] }
+};
+
 /* =========================
    DATA / WHITELIST
 ========================= */
@@ -86,25 +105,45 @@ if (!fs.existsSync(whitelistPath)) {
   fs.writeFileSync(whitelistPath, JSON.stringify([], null, 2));
 }
 
+let whitelistCache = new Set();
+
 function loadWhitelist() {
   try {
     const parsed = JSON.parse(fs.readFileSync(whitelistPath, "utf8"));
-    return Array.isArray(parsed) ? parsed : [];
+    whitelistCache = new Set(Array.isArray(parsed) ? parsed.map(String) : []);
   } catch {
-    return [];
+    whitelistCache = new Set();
   }
+  return whitelistCache;
 }
 
 function saveWhitelist(list) {
-  fs.writeFileSync(whitelistPath, JSON.stringify([...new Set(list)], null, 2));
+  const unique = [...new Set(list.map(String))];
+  fs.writeFileSync(whitelistPath, JSON.stringify(unique, null, 2));
+  whitelistCache = new Set(unique);
 }
 
+loadWhitelist();
+
 function isOwner(userId) {
-  return OWNER_IDS.includes(userId);
+  return OWNER_IDS.has(String(userId));
 }
 
 function isWhitelisted(userId) {
-  return loadWhitelist().includes(userId) || isOwner(userId);
+  return whitelistCache.has(String(userId)) || isOwner(userId);
+}
+
+function isManager(member) {
+  if (!member) return false;
+  if (isWhitelisted(member.id)) return true;
+  return (
+    member.permissions.has(PermissionsBitField.Flags.Administrator) ||
+    member.permissions.has(PermissionsBitField.Flags.ManageGuild)
+  );
+}
+
+function canUseBot(message) {
+  return Boolean(message.guild && message.member && isManager(message.member));
 }
 
 /* =========================
@@ -115,6 +154,9 @@ const MESSAGE_CACHE_TTL = 1000 * 60 * 60;
 
 const dedupeCache = new Map();
 const DEDUPE_TTL = 1000 * 12;
+
+const commandRateLimit = new Map();
+const COMMAND_COOLDOWN_MS = 2500;
 
 function makeDedupeKey(parts = []) {
   return parts.map((x) => String(x ?? "null")).join(":");
@@ -134,6 +176,21 @@ function cleanupDedupeCache() {
   const now = Date.now();
   for (const [key, expiresAt] of dedupeCache.entries()) {
     if (expiresAt <= now) dedupeCache.delete(key);
+  }
+}
+
+function isRateLimited(userId) {
+  const now = Date.now();
+  const until = commandRateLimit.get(userId) || 0;
+  if (until > now) return true;
+  commandRateLimit.set(userId, now + COMMAND_COOLDOWN_MS);
+  return false;
+}
+
+function cleanupRateLimit() {
+  const now = Date.now();
+  for (const [id, until] of commandRateLimit.entries()) {
+    if (until <= now) commandRateLimit.delete(id);
   }
 }
 
@@ -163,6 +220,7 @@ setInterval(() => {
   }
 
   cleanupDedupeCache();
+  cleanupRateLimit();
 }, 5 * 60 * 1000);
 
 /* =========================
@@ -177,7 +235,7 @@ function formatUser(user) {
 }
 
 function formatMember(member) {
-  return member ? `${member.user.tag} (${member.id})` : "Bilinmiyor";
+  return member?.user ? `${member.user.tag} (${member.id})` : "Bilinmiyor";
 }
 
 function getAvatar(entity) {
@@ -202,9 +260,18 @@ function getAvatar(entity) {
   return null;
 }
 
+function sanitizeText(text = "") {
+  return String(text)
+    .replace(/@everyone/g, "@ everyone")
+    .replace(/@here/g, "@ here")
+    .replace(/<@&(\d+)>/g, "@rol")
+    .replace(/<@!?(\d+)>/g, "@uye");
+}
+
 function truncate(text, max = 1000) {
-  if (!text) return "İçerik alınamadı.";
-  return text.length > max ? `${text.slice(0, max - 3)}...` : text;
+  const clean = sanitizeText(text || "");
+  if (!clean) return "İçerik alınamadı.";
+  return clean.length > max ? `${clean.slice(0, max - 3)}...` : clean;
 }
 
 async function getLogChannel(guild, name) {
@@ -218,7 +285,7 @@ async function getLogChannel(guild, name) {
 async function sendLog(guild, logName, embed) {
   const channel = await getLogChannel(guild, logName);
   if (!channel) return;
-  await channel.send({ embeds: [embed] }).catch(() => null);
+  await channel.send({ embeds: [embed], allowedMentions: { parse: [] } }).catch(() => null);
 }
 
 function extractChangedRoleIds(changes = []) {
@@ -356,6 +423,29 @@ function overwriteTypeName(type) {
   return "Bilinmiyor";
 }
 
+function serializeOverwrites(channel) {
+  return channel.permissionOverwrites.cache.map((ow) => ({
+    id: ow.id,
+    type: ow.type,
+    allow: ow.allow.bitfield.toString(),
+    deny: ow.deny.bitfield.toString()
+  }));
+}
+
+async function restoreOverwrites(channel, serialized = []) {
+  try {
+    await channel.permissionOverwrites.set(
+      serialized.map((ow) => ({
+        id: ow.id,
+        type: ow.type,
+        allow: BigInt(ow.allow),
+        deny: BigInt(ow.deny)
+      })),
+      "Whitelist dışı kanal izni geri alındı"
+    );
+  } catch {}
+}
+
 function channelChanges(oldChannel, newChannel) {
   const changes = [];
 
@@ -364,9 +454,7 @@ function channelChanges(oldChannel, newChannel) {
   }
 
   if ((oldChannel.topic || "") !== (newChannel.topic || "")) {
-    changes.push(
-      `Konu: **${oldChannel.topic || "Yok"}** → **${newChannel.topic || "Yok"}**`
-    );
+    changes.push(`Konu: **${oldChannel.topic || "Yok"}** → **${newChannel.topic || "Yok"}**`);
   }
 
   if ((oldChannel.nsfw ?? false) !== (newChannel.nsfw ?? false)) {
@@ -382,9 +470,7 @@ function channelChanges(oldChannel, newChannel) {
   }
 
   if ((oldChannel.bitrate || 0) !== (newChannel.bitrate || 0)) {
-    changes.push(
-      `Bitrate: **${oldChannel.bitrate || 0}** → **${newChannel.bitrate || 0}**`
-    );
+    changes.push(`Bitrate: **${oldChannel.bitrate || 0}** → **${newChannel.bitrate || 0}**`);
   }
 
   if ((oldChannel.userLimit || 0) !== (newChannel.userLimit || 0)) {
@@ -394,41 +480,18 @@ function channelChanges(oldChannel, newChannel) {
   }
 
   if ((oldChannel.parentId || "Yok") !== (newChannel.parentId || "Yok")) {
-    const oldParent = oldChannel.parent?.name || "Yok";
-    const newParent = newChannel.parent?.name || "Yok";
-    changes.push(`Kategori: **${oldParent}** → **${newParent}**`);
+    changes.push(
+      `Kategori: **${oldChannel.parent?.name || "Yok"}** → **${newChannel.parent?.name || "Yok"}**`
+    );
   }
 
   if ((oldChannel.position ?? 0) !== (newChannel.position ?? 0)) {
-    changes.push(
-      `Pozisyon: **${oldChannel.position ?? 0}** → **${newChannel.position ?? 0}**`
-    );
-  }
-
-  if (
-    (oldChannel.defaultAutoArchiveDuration || 0) !==
-    (newChannel.defaultAutoArchiveDuration || 0)
-  ) {
-    changes.push(
-      `Otomatik arşiv süresi: **${oldChannel.defaultAutoArchiveDuration || 0}** → **${newChannel.defaultAutoArchiveDuration || 0}**`
-    );
-  }
-
-  if ((oldChannel.rtcRegion || "Otomatik") !== (newChannel.rtcRegion || "Otomatik")) {
-    changes.push(
-      `RTC Bölgesi: **${oldChannel.rtcRegion || "Otomatik"}** → **${newChannel.rtcRegion || "Otomatik"}**`
-    );
-  }
-
-  if ((oldChannel.videoQualityMode || 1) !== (newChannel.videoQualityMode || 1)) {
-    changes.push(
-      `Video kalite modu: **${oldChannel.videoQualityMode || 1}** → **${newChannel.videoQualityMode || 1}**`
-    );
+    changes.push(`Pozisyon: **${oldChannel.position ?? 0}** → **${newChannel.position ?? 0}**`);
   }
 
   try {
-    const oldOverwrites = oldChannel.permissionOverwrites?.cache || new Map();
-    const newOverwrites = newChannel.permissionOverwrites?.cache || new Map();
+    const oldOverwrites = oldChannel.permissionOverwrites?.cache || new Collection();
+    const newOverwrites = newChannel.permissionOverwrites?.cache || new Collection();
 
     for (const [id, newOverwrite] of newOverwrites) {
       const oldOverwrite = oldOverwrites.get(id);
@@ -443,13 +506,8 @@ function channelChanges(oldChannel, newChannel) {
       const permChanges = permissionDiff(oldOverwrite.allow, newOverwrite.allow);
       const denyChanges = permissionDiff(oldOverwrite.deny, newOverwrite.deny);
 
-      for (const item of permChanges) {
-        changes.push(`İzin güncellendi (${id}): ${item}`);
-      }
-
-      for (const item of denyChanges) {
-        changes.push(`Engel güncellendi (${id}): ${item}`);
-      }
+      for (const item of permChanges) changes.push(`İzin güncellendi (${id}): ${item}`);
+      for (const item of denyChanges) changes.push(`Engel güncellendi (${id}): ${item}`);
     }
 
     for (const [id, oldOverwrite] of oldOverwrites) {
@@ -488,8 +546,7 @@ function roleChanges(oldRole, newRole) {
   }
 
   if (oldRole.permissions.bitfield !== newRole.permissions.bitfield) {
-    const permDiffs = permissionDiff(oldRole.permissions, newRole.permissions);
-    changes.push(...permDiffs);
+    changes.push(...permissionDiff(oldRole.permissions, newRole.permissions));
   }
 
   if ((oldRole.position ?? 0) !== (newRole.position ?? 0)) {
@@ -554,23 +611,23 @@ function helpEmbed() {
         `**Prefix:** \`${PREFIX}\``,
         "",
         `**Moderasyon Komutları**`,
-        `\`${PREFIX}ban @kişi sebep\` → Kullanıcıyı banlar`,
-        `\`${PREFIX}unban ID sebep\` → Banı kaldırır`,
-        `\`${PREFIX}kick @kişi sebep\` → Kullanıcıyı sunucudan atar`,
-        `\`${PREFIX}timeout @kişi 1h sebep\` → Süreli timeout atar`,
-        `\`${PREFIX}sil 50\` → Mesaj temizler`,
+        `\`${PREFIX}ban @kişi sebep\``,
+        `\`${PREFIX}unban ID sebep\``,
+        `\`${PREFIX}kick @kişi sebep\``,
+        `\`${PREFIX}timeout @kişi 1h sebep\``,
+        `\`${PREFIX}sil 50\``,
         "",
         `**Ses Komutları**`,
-        `\`${PREFIX}join\` → Botu bulunduğun ses kanalına sokar`,
-        `\`${PREFIX}leave\` → Botu ses kanalından çıkarır`,
+        `\`${PREFIX}join\``,
+        `\`${PREFIX}leave\``,
         "",
         `**Whitelist Komutları**`,
-        `\`${PREFIX}wl-ekle @kişi\` → Whitelist ekler`,
-        `\`${PREFIX}wl-sil @kişi\` → Whitelistten çıkarır`,
-        `\`${PREFIX}wl-liste\` → Whitelist listesini gösterir`,
+        `\`${PREFIX}wl-ekle @kişi\``,
+        `\`${PREFIX}wl-sil @kişi\``,
+        `\`${PREFIX}wl-liste\``,
         "",
         `**Bilgi**`,
-        `\`${PREFIX}yardım\` → Tüm komutları gösterir`
+        `\`${PREFIX}yardım\``
       ].join("\n")
     )
     .setTimestamp();
@@ -578,14 +635,51 @@ function helpEmbed() {
 
 async function recreateDeletedRole(guild, role) {
   try {
-    await guild.roles.create({
+    return await guild.roles.create({
       name: role.name,
       color: role.color,
       hoist: role.hoist,
       permissions: role.permissions,
       mentionable: role.mentionable,
+      position: role.position,
       reason: "Whitelist dışı rol silme - rol geri oluşturuldu"
     });
+  } catch {
+    return null;
+  }
+}
+
+async function recreateDeletedChannel(channel) {
+  try {
+    if (!channel.guild) return null;
+
+    const options = {
+      name: channel.name,
+      type: channel.type,
+      topic: "topic" in channel ? channel.topic ?? null : undefined,
+      nsfw: "nsfw" in channel ? channel.nsfw ?? false : undefined,
+      bitrate: "bitrate" in channel ? channel.bitrate : undefined,
+      userLimit: "userLimit" in channel ? channel.userLimit : undefined,
+      parent: channel.parentId ?? null,
+      position: channel.position ?? undefined,
+      rateLimitPerUser: "rateLimitPerUser" in channel ? channel.rateLimitPerUser ?? 0 : undefined,
+      rtcRegion: "rtcRegion" in channel ? channel.rtcRegion ?? null : undefined,
+      videoQualityMode: "videoQualityMode" in channel ? channel.videoQualityMode : undefined,
+      permissionOverwrites: serializeOverwrites(channel),
+      reason: "Whitelist dışı kanal silme - kanal geri oluşturuldu"
+    };
+
+    const created = await channel.guild.channels.create(options);
+
+    if (channel.parentId) {
+      await created.setParent(channel.parentId, { lockPermissions: false }).catch(() => null);
+    }
+
+    if (typeof channel.position === "number") {
+      await created.setPosition(channel.position).catch(() => null);
+    }
+
+    return created;
   } catch {
     return null;
   }
@@ -603,15 +697,11 @@ function buildRoleChangeSummary(addedRoles, removedRoles) {
   const lines = [];
 
   if (addedRoles.size) {
-    lines.push(
-      `**Verilen roller:** ${addedRoles.map((role) => role.name).join(", ")}`
-    );
+    lines.push(`**Verilen roller:** ${addedRoles.map((role) => role.name).join(", ")}`);
   }
 
   if (removedRoles.size) {
-    lines.push(
-      `**Alınan roller:** ${removedRoles.map((role) => role.name).join(", ")}`
-    );
+    lines.push(`**Alınan roller:** ${removedRoles.map((role) => role.name).join(", ")}`);
   }
 
   return lines;
@@ -639,6 +729,16 @@ async function fetchDisconnectAuditEntry(guild, memberId, channelId) {
   });
 }
 
+async function safeReply(message, contentOrOptions) {
+  if (!message?.channel) return null;
+
+  if (typeof contentOrOptions === "string") {
+    return message.reply({ content: contentOrOptions, ...SAFE_REPLY }).catch(() => null);
+  }
+
+  return message.reply({ ...contentOrOptions, ...SAFE_REPLY }).catch(() => null);
+}
+
 /* =========================
    READY
 ========================= */
@@ -654,24 +754,21 @@ client.once("ready", async () => {
     try {
       const channel = await client.channels.fetch(AUTO_CHANNEL_JOIN).catch(() => null);
 
-      if (!channel) {
-        return console.log("AUTO_CHANNEL_JOIN kanal ID bulunamadı.");
-      }
-
-      if (
-        channel.type !== ChannelType.GuildVoice &&
-        channel.type !== ChannelType.GuildStageVoice
-      ) {
+      if (!channel) return console.log("AUTO_CHANNEL_JOIN kanal ID bulunamadı.");
+      if (channel.type !== ChannelType.GuildVoice && channel.type !== ChannelType.GuildStageVoice) {
         return console.log("AUTO_CHANNEL_JOIN bir ses kanalı değil.");
       }
 
-      joinVoiceChannel({
-        channelId: channel.id,
-        guildId: channel.guild.id,
-        adapterCreator: channel.guild.voiceAdapterCreator,
-        selfDeaf: true,
-        selfMute: false
-      });
+      const existing = getVoiceConnection(channel.guild.id);
+      if (!existing) {
+        joinVoiceChannel({
+          channelId: channel.id,
+          guildId: channel.guild.id,
+          adapterCreator: channel.guild.voiceAdapterCreator,
+          selfDeaf: true,
+          selfMute: false
+        });
+      }
 
       console.log(`Otomatik ses kanalına bağlandı: ${channel.name}`);
     } catch (error) {
@@ -684,12 +781,12 @@ client.once("ready", async () => {
    MESSAGE CACHE EVENTS
 ========================= */
 client.on("messageCreate", (message) => {
-  if (!message.guild || message.author?.bot) return;
+  if (!message.guild || message.author?.bot || message.webhookId || message.system) return;
   cacheMessage(message);
 });
 
 client.on("messageUpdate", (_, newMessage) => {
-  if (!newMessage.guild || newMessage.author?.bot) return;
+  if (!newMessage.guild || newMessage.author?.bot || newMessage.webhookId || newMessage.system) return;
   cacheMessage(newMessage);
 });
 
@@ -697,57 +794,60 @@ client.on("messageUpdate", (_, newMessage) => {
    COMMANDS
 ========================= */
 client.on("messageCreate", async (message) => {
-  if (!message.guild || message.author.bot) return;
+  if (!message.guild || message.author.bot || message.webhookId || message.system) return;
   if (!message.content.startsWith(PREFIX)) return;
 
   const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
   const command = args.shift()?.toLowerCase();
   if (!command) return;
 
-  if (command === "yardım" || command === "help") {
-    return message.reply({ embeds: [helpEmbed()] });
+  if (!canUseBot(message)) return;
+  if (isRateLimited(message.author.id)) return;
+
+  if (command === "yardım" || command === "yardim" || command === "help") {
+    return safeReply(message, { embeds: [helpEmbed()] });
   }
 
   if (command === "wl-ekle") {
     if (!isOwner(message.author.id)) {
-      return message.reply("Bu komutu sadece bot sahibi kullanabilir.");
+      return safeReply(message, "Bu komutu sadece bot sahibi kullanabilir.");
     }
 
     const target = await resolveMember(message.guild, args[0]);
-    if (!target) return message.reply("Kullanıcı bulunamadı.");
+    if (!target) return safeReply(message, "Kullanıcı bulunamadı.");
 
-    const list = loadWhitelist();
+    const list = [...whitelistCache];
     if (list.includes(target.id)) {
-      return message.reply("Bu kullanıcı zaten whitelistte.");
+      return safeReply(message, "Bu kullanıcı zaten whitelistte.");
     }
 
     list.push(target.id);
     saveWhitelist(list);
 
-    return message.reply(`Whitelist eklendi: **${target.user.tag}** (${target.id})`);
+    return safeReply(message, `Whitelist eklendi: **${target.user.tag}** (${target.id})`);
   }
 
   if (command === "wl-sil") {
     if (!isOwner(message.author.id)) {
-      return message.reply("Bu komutu sadece bot sahibi kullanabilir.");
+      return safeReply(message, "Bu komutu sadece bot sahibi kullanabilir.");
     }
 
     const target = await resolveMember(message.guild, args[0]);
-    if (!target) return message.reply("Kullanıcı bulunamadı.");
+    if (!target) return safeReply(message, "Kullanıcı bulunamadı.");
 
-    const list = loadWhitelist().filter((id) => id !== target.id);
+    const list = [...whitelistCache].filter((id) => id !== target.id);
     saveWhitelist(list);
 
-    return message.reply(`Whitelistten çıkarıldı: **${target.user.tag}** (${target.id})`);
+    return safeReply(message, `Whitelistten çıkarıldı: **${target.user.tag}** (${target.id})`);
   }
 
   if (command === "wl-liste") {
     if (!isOwner(message.author.id)) {
-      return message.reply("Bu komutu sadece bot sahibi kullanabilir.");
+      return safeReply(message, "Bu komutu sadece bot sahibi kullanabilir.");
     }
 
-    const list = loadWhitelist();
-    if (!list.length) return message.reply("Whitelist boş.");
+    const list = [...whitelistCache];
+    if (!list.length) return safeReply(message, "Whitelist boş.");
 
     const lines = await Promise.all(
       list.map(async (id, i) => {
@@ -760,53 +860,54 @@ client.on("messageCreate", async (message) => {
       })
     );
 
-    return message.reply(`**Whitelist Listesi**\n${lines.join("\n")}`);
+    return safeReply(message, `**Whitelist Listesi**\n${lines.join("\n")}`);
   }
 
   if (command === "ban") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) {
-      return message.reply("Ban yetkin yok.");
+      return safeReply(message, "Ban yetkin yok.");
     }
 
     const target = await resolveMember(message.guild, args[0]);
-    if (!target) return message.reply("Banlanacak kullanıcı bulunamadı.");
-    if (target.id === message.author.id) return message.reply("Kendini banlayamazsın.");
+    if (!target) return safeReply(message, "Banlanacak kullanıcı bulunamadı.");
+    if (target.id === message.author.id) return safeReply(message, "Kendini banlayamazsın.");
+    if (isOwner(target.id)) return safeReply(message, "Owner banlanamaz.");
     if (!target.bannable) {
-      return message.reply("Bu kullanıcıyı banlayamıyorum. Rol sırası veya yetkiyi kontrol et.");
+      return safeReply(message, "Bu kullanıcıyı banlayamıyorum. Rol sırası veya yetkiyi kontrol et.");
     }
 
-    const reason = args.slice(1).join(" ") || "Sebep belirtilmedi.";
+    const reason = sanitizeText(args.slice(1).join(" ") || "Sebep belirtilmedi.");
     await target.ban({ reason: `${reason} | Komutu kullanan: ${message.author.tag}` });
 
-    return message.reply(`**${target.user.tag}** banlandı. Sebep: **${reason}**`);
+    return safeReply(message, `**${target.user.tag}** banlandı. Sebep: **${reason}**`);
   }
 
   if (command === "unban") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) {
-      return message.reply("Ban kaldırma yetkin yok.");
+      return safeReply(message, "Ban kaldırma yetkin yok.");
     }
 
     const userId = args[0]?.replace(/[^0-9]/g, "");
     if (!userId) {
-      return message.reply("Kullanıcı ID girmelisin. Örnek: `.unban 123456789012345678 sebep`");
+      return safeReply(message, "Kullanıcı ID girmelisin. Örnek: `.unban 123456789012345678 sebep`");
     }
 
     let bannedUser;
     try {
       bannedUser = await message.guild.bans.fetch(userId);
     } catch {
-      return message.reply("Bu kullanıcı banlı görünmüyor.");
+      return safeReply(message, "Bu kullanıcı banlı görünmüyor.");
     }
 
-    const reason = args.slice(1).join(" ") || "Sebep belirtilmedi.";
+    const reason = sanitizeText(args.slice(1).join(" ") || "Sebep belirtilmedi.");
     await message.guild.members.unban(
       userId,
       `${reason} | Komutu kullanan: ${message.author.tag}`
@@ -827,116 +928,124 @@ client.on("messageCreate", async (message) => {
 
     await sendLog(message.guild, SETTINGS.banLogName, embed);
 
-    return message.reply(`**${userId}** ID'li kullanıcının banı kaldırıldı. Sebep: **${reason}**`);
+    return safeReply(message, `**${userId}** ID'li kullanıcının banı kaldırıldı. Sebep: **${reason}**`);
   }
 
   if (command === "kick") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     if (!message.member.permissions.has(PermissionsBitField.Flags.KickMembers)) {
-      return message.reply("Kick yetkin yok.");
+      return safeReply(message, "Kick yetkin yok.");
     }
 
     const target = await resolveMember(message.guild, args[0]);
-    if (!target) return message.reply("Atılacak kullanıcı bulunamadı.");
-    if (target.id === message.author.id) return message.reply("Kendini kickleyemezsin.");
+    if (!target) return safeReply(message, "Atılacak kullanıcı bulunamadı.");
+    if (target.id === message.author.id) return safeReply(message, "Kendini kickleyemezsin.");
+    if (isOwner(target.id)) return safeReply(message, "Owner kicklenemez.");
     if (!target.kickable) {
-      return message.reply("Bu kullanıcıyı kickleyemiyorum. Rol sırası veya yetkiyi kontrol et.");
+      return safeReply(message, "Bu kullanıcıyı kickleyemiyorum. Rol sırası veya yetkiyi kontrol et.");
     }
 
-    const reason = args.slice(1).join(" ") || "Sebep belirtilmedi.";
+    const reason = sanitizeText(args.slice(1).join(" ") || "Sebep belirtilmedi.");
     await target.kick(`${reason} | Komutu kullanan: ${message.author.tag}`);
 
-    return message.reply(`**${target.user.tag}** kicklendi. Sebep: **${reason}**`);
+    return safeReply(message, `**${target.user.tag}** kicklendi. Sebep: **${reason}**`);
   }
 
   if (command === "timeout") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     if (!message.member.permissions.has(PermissionsBitField.Flags.ModerateMembers)) {
-      return message.reply("Timeout yetkin yok.");
+      return safeReply(message, "Timeout yetkin yok.");
     }
 
     const target = await resolveMember(message.guild, args[0]);
     const durationMs = parseDuration(args[1]);
 
-    if (!target) return message.reply("Timeout atılacak kullanıcı bulunamadı.");
+    if (!target) return safeReply(message, "Timeout atılacak kullanıcı bulunamadı.");
     if (!durationMs) {
-      return message.reply("Süre formatı yanlış. Örnek: `.timeout @kullanıcı 1h sebep`");
+      return safeReply(message, "Süre formatı yanlış. Örnek: `.timeout @kullanıcı 1h sebep`");
     }
+    if (target.id === message.author.id) return safeReply(message, "Kendine timeout atamazsın.");
+    if (isOwner(target.id)) return safeReply(message, "Owner'a timeout atılamaz.");
     if (!target.moderatable) {
-      return message.reply("Bu kullanıcıya timeout atamıyorum.");
+      return safeReply(message, "Bu kullanıcıya timeout atamıyorum.");
     }
 
-    const reason = args.slice(2).join(" ") || "Sebep belirtilmedi.";
+    const reason = sanitizeText(args.slice(2).join(" ") || "Sebep belirtilmedi.");
     await target.timeout(durationMs, `${reason} | Komutu kullanan: ${message.author.tag}`);
 
-    return message.reply(
+    return safeReply(
+      message,
       `**${target.user.tag}** kullanıcısına **${humanizeDuration(durationMs)}** timeout atıldı.`
     );
   }
 
   if (command === "sil") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
-      return message.reply("Mesaj silme yetkin yok.");
+      return safeReply(message, "Mesaj silme yetkin yok.");
     }
 
     const amount = Number(args[0]);
     if (!amount || amount < 1 || amount > 100) {
-      return message.reply("1 ile 100 arasında sayı girmelisin.");
+      return safeReply(message, "1 ile 100 arasında sayı girmelisin.");
     }
 
     const deleted = await message.channel.bulkDelete(amount, true).catch(() => null);
-    if (!deleted) return message.reply("Mesajlar silinemedi.");
+    if (!deleted) return safeReply(message, "Mesajlar silinemedi.");
 
     const info = await message.channel
-      .send(`#${message.channel.name} kanalından **${deleted.size}** adet mesaj sildim.`)
+      .send({
+        content: `#${message.channel.name} kanalından **${deleted.size}** adet mesaj sildim.`,
+        allowedMentions: { parse: [] }
+      })
       .catch(() => null);
 
-    if (info) {
-      setTimeout(() => info.delete().catch(() => null), 5000);
-    }
+    if (info) setTimeout(() => info.delete().catch(() => null), 5000);
     return;
   }
 
   if (command === "join") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     if (!message.member.voice.channel) {
-      return message.reply("Önce bir ses kanalına girmen gerekiyor.");
+      return safeReply(message, "Önce bir ses kanalına girmen gerekiyor.");
     }
 
-    joinVoiceChannel({
-      channelId: message.member.voice.channel.id,
-      guildId: message.guild.id,
-      adapterCreator: message.guild.voiceAdapterCreator,
-      selfDeaf: true,
-      selfMute: false
-    });
+    const existing = getVoiceConnection(message.guild.id);
+    if (!existing) {
+      joinVoiceChannel({
+        channelId: message.member.voice.channel.id,
+        guildId: message.guild.id,
+        adapterCreator: message.guild.voiceAdapterCreator,
+        selfDeaf: true,
+        selfMute: false
+      });
+    }
 
-    return message.reply(`Ses kanalına girdim: **${message.member.voice.channel.name}**`);
+    return safeReply(message, `Ses kanalına girdim: **${message.member.voice.channel.name}**`);
   }
 
   if (command === "leave") {
     if (!isWhitelisted(message.author.id)) {
-      return message.reply("Whitelistte olmadığın için bu komutu kullanamazsın.");
+      return safeReply(message, "Whitelistte olmadığın için bu komutu kullanamazsın.");
     }
 
     const connection = getVoiceConnection(message.guild.id);
-    if (!connection) return message.reply("Zaten bir ses kanalında değilim.");
+    if (!connection) return safeReply(message, "Zaten bir ses kanalında değilim.");
 
     connection.destroy();
-    return message.reply("Ses kanalından çıktım.");
+    return safeReply(message, "Ses kanalından çıktım.");
   }
 });
 
@@ -964,12 +1073,10 @@ client.on("channelCreate", async (channel) => {
     .setTitle("Kanal Oluşturuldu")
     .setDescription(
       [
-        `**Kanal:** ${channel.name}`,
+        `**Kanal:** ${sanitizeText(channel.name)}`,
         `**Tür:** ${ChannelType[channel.type] || channel.type}`,
         `**Oluşturan kişi:** ${formatUser(executor)}`,
-        unauthorized
-          ? `**Durum:** Yetkisiz kanal oluşturma algılandı`
-          : `**Durum:** Kanal oluşturuldu`
+        unauthorized ? `**Durum:** Yetkisiz kanal oluşturma algılandı` : `**Durum:** Kanal oluşturuldu`
       ].join("\n")
     )
     .setThumbnail(getAvatar(executor))
@@ -1004,12 +1111,10 @@ client.on("channelDelete", async (channel) => {
     .setTitle("Kanal Silindi")
     .setDescription(
       [
-        `**Kanal:** ${channel.name}`,
+        `**Kanal:** ${sanitizeText(channel.name)}`,
         `**Tür:** ${ChannelType[channel.type] || channel.type}`,
         `**Silen kişi:** ${formatUser(executor)}`,
-        unauthorized
-          ? `**Durum:** Yetkisiz kanal silme algılandı`
-          : `**Durum:** Kanal silindi`
+        unauthorized ? `**Durum:** Yetkisiz kanal silme algılandı` : `**Durum:** Kanal silindi`
       ].join("\n")
     )
     .setThumbnail(getAvatar(executor))
@@ -1018,6 +1123,7 @@ client.on("channelDelete", async (channel) => {
   await sendLog(channel.guild, SETTINGS.channelLogName, embed);
 
   if (unauthorized) {
+    await recreateDeletedChannel(channel);
     await banMemberSafe(channel.guild, executor.id, "Whitelist dışı kanal silme");
   }
 });
@@ -1026,17 +1132,9 @@ client.on("channelUpdate", async (oldChannel, newChannel) => {
   if (!newChannel.guild) return;
 
   const changes = channelChanges(oldChannel, newChannel);
+  if (changes.length === 1 && changes[0] === "Kanal ayarlarında değişiklik yapıldı.") return;
 
-  if (changes.length === 1 && changes[0] === "Kanal ayarlarında değişiklik yapıldı.") {
-    return;
-  }
-
-  const key = makeDedupeKey([
-    "channelUpdate",
-    newChannel.guild.id,
-    newChannel.id,
-    changes.join("|")
-  ]);
+  const key = makeDedupeKey(["channelUpdate", newChannel.guild.id, newChannel.id, changes.join("|")]);
   if (wasRecentlyHandled(key)) return;
 
   const entry = await fetchAuditEntry(newChannel.guild, AuditLogEvent.ChannelUpdate, newChannel.id, {
@@ -1048,16 +1146,17 @@ client.on("channelUpdate", async (oldChannel, newChannel) => {
 
   const executor = entry?.executor || null;
   const unauthorized = executor && !executor.bot && !isWhitelisted(executor.id);
+  const oldOverwriteState = serializeOverwrites(oldChannel);
 
   const embed = new EmbedBuilder()
     .setColor(unauthorized ? COLORS.red : COLORS.yellow)
     .setTitle("Kanal Düzenlendi")
     .setDescription(
       [
-        `**Kanal:** ${newChannel.name}`,
+        `**Kanal:** ${sanitizeText(newChannel.name)}`,
         `**Düzenleyen kişi:** ${formatUser(executor)}`,
         `**Yapılan değişiklikler:**`,
-        changes.map((x) => `• ${x}`).join("\n")
+        changes.map((x) => `• ${sanitizeText(x)}`).join("\n")
       ].join("\n")
     )
     .setThumbnail(getAvatar(executor))
@@ -1067,41 +1166,28 @@ client.on("channelUpdate", async (oldChannel, newChannel) => {
 
   if (unauthorized) {
     try {
-      await newChannel
-        .edit(
-          {
-            name: oldChannel.name,
-            topic: oldChannel.topic ?? null,
-            nsfw: oldChannel.nsfw ?? false,
-            rateLimitPerUser: oldChannel.rateLimitPerUser ?? 0,
-            bitrate: oldChannel.bitrate,
-            userLimit: oldChannel.userLimit,
-            parent: oldChannel.parentId ?? null,
-            rtcRegion: oldChannel.rtcRegion ?? null,
-            videoQualityMode: oldChannel.videoQualityMode,
-            defaultAutoArchiveDuration: oldChannel.defaultAutoArchiveDuration
-          },
-          "Whitelist dışı kanal düzenleme geri alındı"
-        )
-        .catch(() => null);
+      await newChannel.edit(
+        {
+          name: oldChannel.name,
+          topic: "topic" in oldChannel ? oldChannel.topic ?? null : undefined,
+          nsfw: "nsfw" in oldChannel ? oldChannel.nsfw ?? false : undefined,
+          rateLimitPerUser: "rateLimitPerUser" in oldChannel ? oldChannel.rateLimitPerUser ?? 0 : undefined,
+          bitrate: "bitrate" in oldChannel ? oldChannel.bitrate : undefined,
+          userLimit: "userLimit" in oldChannel ? oldChannel.userLimit : undefined,
+          parent: oldChannel.parentId ?? null,
+          rtcRegion: "rtcRegion" in oldChannel ? oldChannel.rtcRegion ?? null : undefined,
+          videoQualityMode: "videoQualityMode" in oldChannel ? oldChannel.videoQualityMode : undefined,
+          defaultAutoArchiveDuration: "defaultAutoArchiveDuration" in oldChannel
+            ? oldChannel.defaultAutoArchiveDuration
+            : undefined
+        },
+        "Whitelist dışı kanal düzenleme geri alındı"
+      ).catch(() => null);
 
-      try {
-        const oldOverwrites = oldChannel.permissionOverwrites?.cache;
-        if (oldOverwrites) {
-          for (const overwrite of oldOverwrites.values()) {
-            await newChannel.permissionOverwrites
-              .edit(overwrite.id, {
-                ViewChannel: overwrite.allow.has("ViewChannel"),
-                SendMessages: overwrite.allow.has("SendMessages"),
-                ManageChannels: overwrite.allow.has("ManageChannels"),
-                ManageRoles: overwrite.allow.has("ManageRoles"),
-                Connect: overwrite.allow.has("Connect"),
-                Speak: overwrite.allow.has("Speak")
-              })
-              .catch(() => null);
-          }
-        }
-      } catch {}
+      await restoreOverwrites(newChannel, oldOverwriteState);
+      if (typeof oldChannel.position === "number") {
+        await newChannel.setPosition(oldChannel.position).catch(() => null);
+      }
     } catch {}
 
     await banMemberSafe(newChannel.guild, executor.id, "Whitelist dışı kanal düzenleme");
@@ -1130,11 +1216,9 @@ client.on("roleCreate", async (role) => {
     .setTitle("Rol Oluşturuldu")
     .setDescription(
       [
-        `**Rol:** ${role.name}`,
+        `**Rol:** ${sanitizeText(role.name)}`,
         `**Oluşturan kişi:** ${formatUser(executor)}`,
-        unauthorized
-          ? `**Durum:** Yetkisiz rol oluşturma algılandı`
-          : `**Durum:** Rol oluşturuldu`
+        unauthorized ? `**Durum:** Yetkisiz rol oluşturma algılandı` : `**Durum:** Rol oluşturuldu`
       ].join("\n")
     )
     .setThumbnail(getAvatar(executor))
@@ -1167,11 +1251,9 @@ client.on("roleDelete", async (role) => {
     .setTitle("Rol Silindi")
     .setDescription(
       [
-        `**Rol:** ${role.name}`,
+        `**Rol:** ${sanitizeText(role.name)}`,
         `**Silen kişi:** ${formatUser(executor)}`,
-        unauthorized
-          ? `**Durum:** Yetkisiz rol silme algılandı`
-          : `**Durum:** Rol silindi`
+        unauthorized ? `**Durum:** Yetkisiz rol silme algılandı` : `**Durum:** Rol silindi`
       ].join("\n")
     )
     .setThumbnail(getAvatar(executor))
@@ -1205,10 +1287,10 @@ client.on("roleUpdate", async (oldRole, newRole) => {
     .setTitle("Rol Düzenlendi")
     .setDescription(
       [
-        `**Rol:** ${newRole.name}`,
+        `**Rol:** ${sanitizeText(newRole.name)}`,
         `**Düzenleyen kişi:** ${formatUser(executor)}`,
         `**Yapılan değişiklikler:**`,
-        changes.map((x) => `• ${x}`).join("\n")
+        changes.map((x) => `• ${sanitizeText(x)}`).join("\n")
       ].join("\n")
     )
     .setThumbnail(getAvatar(executor))
@@ -1228,6 +1310,7 @@ client.on("roleUpdate", async (oldRole, newRole) => {
         },
         "Whitelist dışı rol düzenleme geri alındı"
       );
+      await newRole.setPosition(oldRole.position).catch(() => null);
     } catch {}
 
     await banMemberSafe(newRole.guild, executor.id, "Whitelist dışı rol düzenleme");
@@ -1265,12 +1348,7 @@ client.on("guildMemberUpdate", async (oldMember, newMember) => {
       ]);
 
       if (!wasRecentlyHandled(dedupeKey, 15000)) {
-        const entry = await fetchRoleUpdateAuditEntry(
-          newMember.guild,
-          newMember.id,
-          changedRoleIds
-        );
-
+        const entry = await fetchRoleUpdateAuditEntry(newMember.guild, newMember.id, changedRoleIds);
         const executor = entry?.executor || null;
 
         const embed = new EmbedBuilder()
@@ -1296,15 +1374,13 @@ client.on("guildMemberUpdate", async (oldMember, newMember) => {
 
         if (executor && !executor.bot && !isWhitelisted(executor.id)) {
           for (const role of addedRoles.values()) {
-            await newMember.roles
-              .remove(role.id, "Whitelist dışı rol verme geri alındı")
-              .catch(() => null);
+            if (role.managed) continue;
+            await newMember.roles.remove(role.id, "Whitelist dışı rol verme geri alındı").catch(() => null);
           }
 
           for (const role of removedRoles.values()) {
-            await newMember.roles
-              .add(role.id, "Whitelist dışı rol alma geri alındı")
-              .catch(() => null);
+            if (role.managed) continue;
+            await newMember.roles.add(role.id, "Whitelist dışı rol alma geri alındı").catch(() => null);
           }
 
           await banMemberSafe(newMember.guild, executor.id, "Whitelist dışı rol işlemi");
@@ -1339,7 +1415,7 @@ client.on("guildMemberUpdate", async (oldMember, newMember) => {
           `**Kullanıcı:** ${formatMember(newMember)}`,
           `**İşlemi yapan kişi:** ${formatUser(executor)}`,
           isTimeoutAdded
-            ? `**Süre:** ${humanizeDuration(newTimeout - Date.now())}`
+            ? `**Süre:** ${humanizeDuration(Math.max(0, newTimeout - Date.now()))}`
             : `**Durum:** Timeout kaldırıldı`
         ].join("\n")
       )
@@ -1365,7 +1441,7 @@ client.on("guildBanAdd", async (ban) => {
   });
 
   const executor = entry?.executor || null;
-  const reason = entry?.reason || "Sebep belirtilmedi.";
+  const reason = sanitizeText(entry?.reason || "Sebep belirtilmedi.");
 
   if (executor && !executor.bot && !isWhitelisted(executor.id)) {
     await ban.guild.members.unban(ban.user.id, "Whitelist dışı ban geri alındı").catch(() => null);
@@ -1403,7 +1479,7 @@ client.on("guildMemberRemove", async (member) => {
   if (!entry) return;
 
   const executor = entry.executor || null;
-  const reason = entry.reason || "Sebep belirtilmedi.";
+  const reason = sanitizeText(entry.reason || "Sebep belirtilmedi.");
 
   if (executor && !executor.bot && !isWhitelisted(executor.id)) {
     await banMemberSafe(member.guild, executor.id, "Whitelist dışı sağ tık kick");
@@ -1443,18 +1519,11 @@ client.on("messageDelete", async (message) => {
 
   const author =
     fetched.author ||
-    (cachedData
-      ? { tag: cachedData.authorTag, id: cachedData.authorId }
-      : null);
+    (cachedData ? { tag: cachedData.authorTag, id: cachedData.authorId } : null);
 
   if (author?.bot) return;
 
-  const deleteDedupeKey = makeDedupeKey([
-    "messageDelete",
-    message.guild.id,
-    message.id,
-    author?.id
-  ]);
+  const deleteDedupeKey = makeDedupeKey(["messageDelete", message.guild.id, message.id, author?.id]);
   if (wasRecentlyHandled(deleteDedupeKey, 10000)) return;
 
   const deleterEntry = author
@@ -1466,16 +1535,11 @@ client.on("messageDelete", async (message) => {
 
   const deleter = deleterEntry?.executor || null;
 
-  const content =
-    fetched.content ||
-    cachedData?.content ||
-    "İçerik alınamadı.";
-
+  const content = fetched.content || cachedData?.content || "İçerik alınamadı.";
   const attachments = [
     ...(fetched.attachments ? [...fetched.attachments.values()].map((a) => a.url) : []),
     ...(cachedData?.attachments || [])
   ];
-
   const uniqueAttachments = [...new Set(attachments)];
 
   const desc = [
@@ -1483,7 +1547,7 @@ client.on("messageDelete", async (message) => {
     `**Mesajı silen:** ${formatUser(deleter)}`,
     `**Kanal:** ${fetched.channel || message.channel}`,
     `**Silinen mesaj:**`,
-    truncate(content)
+    `\`\`\`\n${truncate(content, 900)}\n\`\`\``
   ];
 
   if (uniqueAttachments.length) {
@@ -1500,7 +1564,6 @@ client.on("messageDelete", async (message) => {
     .setTimestamp();
 
   await sendLog(message.guild, SETTINGS.messageLogName, embed);
-
   messageCache.delete(message.id);
 });
 
@@ -1536,18 +1599,10 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
   const guild = newState.guild || oldState.guild;
   if (!guild) return;
 
-  if (
-    oldState.channelId &&
-    !newState.channelId &&
-    oldState.member?.id !== client.user?.id
-  ) {
-    const disconnectEntry = await fetchDisconnectAuditEntry(
-      guild,
-      oldState.id,
-      oldState.channelId
-    );
-
+  if (oldState.channelId && !newState.channelId && oldState.member?.id !== client.user?.id) {
+    const disconnectEntry = await fetchDisconnectAuditEntry(guild, oldState.id, oldState.channelId);
     const wasForcedDisconnect = Boolean(disconnectEntry?.executor);
+
     const voiceDedupeKey = makeDedupeKey([
       "voiceLeaveOrDisconnect",
       guild.id,
@@ -1568,7 +1623,7 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
           [
             `**Bağlantısı kesilen kişi:** ${formatMember(oldState.member)}`,
             `**Bağlantıyı kesen kişi:** ${formatUser(executor)}`,
-            `**Eski kanal:** ${oldState.channel?.name || "Bilinmiyor"}`
+            `**Eski kanal:** ${sanitizeText(oldState.channel?.name || "Bilinmiyor")}`
           ].join("\n")
         )
         .setThumbnail(getAvatar(oldState.member))
@@ -1584,7 +1639,7 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
       .setDescription(
         [
           `**Kullanıcı:** ${formatMember(oldState.member)}`,
-          `**Kanal:** ${oldState.channel?.name || "Bilinmiyor"}`
+          `**Kanal:** ${sanitizeText(oldState.channel?.name || "Bilinmiyor")}`
         ].join("\n")
       )
       .setThumbnail(getAvatar(oldState.member))
@@ -1604,7 +1659,7 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
       .setDescription(
         [
           `**Kullanıcı:** ${formatMember(newState.member)}`,
-          `**Kanal:** ${newState.channel?.name || "Bilinmiyor"}`
+          `**Kanal:** ${sanitizeText(newState.channel?.name || "Bilinmiyor")}`
         ].join("\n")
       )
       .setThumbnail(getAvatar(newState.member))
@@ -1630,8 +1685,8 @@ client.on("voiceStateUpdate", async (oldState, newState) => {
       .setDescription(
         [
           `**Kullanıcı:** ${formatMember(newState.member)}`,
-          `**Eski kanal:** ${oldState.channel?.name || "Bilinmiyor"}`,
-          `**Yeni kanal:** ${newState.channel?.name || "Bilinmiyor"}`
+          `**Eski kanal:** ${sanitizeText(oldState.channel?.name || "Bilinmiyor")}`,
+          `**Yeni kanal:** ${sanitizeText(newState.channel?.name || "Bilinmiyor")}`
         ].join("\n")
       )
       .setThumbnail(getAvatar(newState.member))
@@ -1650,6 +1705,20 @@ process.on("unhandledRejection", (error) => {
 
 process.on("uncaughtException", (error) => {
   console.error("Uncaught Exception:", error);
+});
+
+process.on("SIGINT", () => {
+  try {
+    client.destroy();
+  } catch {}
+  process.exit(0);
+});
+
+process.on("SIGTERM", () => {
+  try {
+    client.destroy();
+  } catch {}
+  process.exit(0);
 });
 
 /* =========================
